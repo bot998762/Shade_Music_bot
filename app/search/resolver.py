@@ -113,11 +113,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import signal
 from typing import Optional
 
 from app.infrastructure.logger import logger
 from app.infrastructure.memprobe import log_memory, poll_memory_during
+from app.infrastructure.memtrim import trim_process_memory
 from app.shared.constants import (
     COOKIES_SECRETS_DIR,
     COOKIES_TMP_DIR,
@@ -178,6 +180,92 @@ _YDL_FORMAT = "bestaudio[acodec!=none]/best[acodec!=none]/best"
 # PO-token generation overhead on top of n-sig, increasing runtime memory.
 _PLAYER_CLIENT = "tv_embedded"
 
+# ── Deno V8 flags (memory budget) ──────────────────────────────────────────────
+# Observed (Render Free 512 MiB, 2026-11-26): Deno grows ≈93 → ≈258 MB while
+# yt-dlp-ejs parses the YouTube player JS; a resolve already reaches the container
+# limit (cgroup peak 512 MB) and the second resolve after a play→stop cycle was
+# OOM-killed.
+#
+# Hypothesis (NOT verified on Deno): V8 is not told about the 512 MiB cgroup
+# limit, so it lets the young generation and garbage grow instead of collecting.
+#
+# DEFAULT = one soft flag:
+#   --max-semi-space-size=2   cap the young generation (V8's default maximum is
+#                             16 MB per semi-space) — more frequent, cheaper
+#                             scavenges.  It cannot cause a heap-limit crash.
+# Analog measurement (NOT Deno): Node 22 / V8 12.4 + acorn parsing a 3.2 MB script,
+# peak RSS ≈134 MB → ≈116 MB (≈ −18 MB).  The effect on Deno, on Render, is
+# UNMEASURED.
+#
+# Considered and NOT made defaults (same analog):
+#   --single-threaded-gc      no change (≈134 → ≈134 MB); adds a flag for no gain
+#   --max-old-space-size=N    no reduction at 64–160 MB and a fatal heap-limit
+#                             abort at 48 MB (the live parse data exceeds it), so
+#                             a hard cap can only fail, never save memory, until
+#                             the real live heap size is known
+# Operators may still try either via the env var below, without a code change.
+#
+# Deno reads DENO_V8_FLAGS as a COMMA-separated list and exits with an error
+# (`error: V8 did not recognize flag '...'`, exit 1) on an unrecognised flag
+# (deno cli util/v8.rs).  Hence the one-shot fallback in
+# StreamResolver._resolve_with_v8_fallback().  Whether yt-dlp surfaces Deno's
+# stderr in its own output is UNVERIFIED, so that fallback may never trigger; the
+# reliable escape hatch is the "off" switch.
+#
+# Override at runtime (no rebuild):  SHADE_DENO_V8_FLAGS="--max-old-space-size=160"
+# Disable entirely:                  SHADE_DENO_V8_FLAGS=off
+# What the bot SETS is logged per resolve ([RESOLVE] DENO_V8_FLAGS ...); what the
+# Deno PROCESS actually received is logged by memprobe ([MEM] deno lines,
+# DENO_V8_FLAGS_in_process_env=...).
+_V8_FLAGS_DEFAULT = "--max-semi-space-size=2"
+_V8_FLAGS_ENV_VAR = "SHADE_DENO_V8_FLAGS"
+_V8_FLAGS_OFF_VALUES = frozenset({"", "off", "none", "false", "0", "disabled"})
+
+# stderr signatures that mean "the V8 flags (or the heap they impose) broke Deno",
+# as opposed to an ordinary extraction failure (private video, geo block, ...).
+_V8_FLAG_FAILURE_RE = re.compile(
+    r"unrecognized.{0,40}v8|v8.{0,40}(flag|option)|heap limit|"
+    r"allocation failed|heap out of memory|fatal error.{0,60}(heap|memory)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# Latched True when a flag-induced failure was confirmed (retry without flags
+# succeeded).  Lasts for the life of the process; a restart re-tries the flags.
+_v8_flags_disabled: bool = False
+
+
+def _deno_v8_flags() -> Optional[str]:
+    """
+    Return the DENO_V8_FLAGS value to pass to yt-dlp's Deno child, or None.
+
+    Resolution order: latched-disabled → None; ``SHADE_DENO_V8_FLAGS`` unset →
+    default; set to an "off" value → None; otherwise the operator's flags,
+    normalised to the comma-separated form Deno requires.
+    """
+    if _v8_flags_disabled:
+        return None
+    raw = os.environ.get(_V8_FLAGS_ENV_VAR)
+    if raw is None:
+        return _V8_FLAGS_DEFAULT
+    if raw.strip().lower() in _V8_FLAGS_OFF_VALUES:
+        return None
+    parts = [p for p in re.split(r"[,\s]+", raw.strip()) if p]
+    return ",".join(parts) if parts else None
+
+
+def _subprocess_env(v8_flags: Optional[str]) -> dict:
+    """
+    Environment for the yt-dlp child.  This module owns DENO_V8_FLAGS for the
+    child: set when ``v8_flags`` is given, removed otherwise (so a retry
+    without flags is genuinely flag-free).  os.environ itself is not modified.
+    """
+    env = dict(os.environ)
+    if v8_flags:
+        env["DENO_V8_FLAGS"] = v8_flags
+    else:
+        env.pop("DENO_V8_FLAGS", None)
+    return env
+
 # ── Concurrency gate ───────────────────────────────────────────────────────────
 # Caps simultaneous yt-dlp subprocesses at 1.
 # Peak memory per subprocess: yt-dlp ≈92 MB PSS + Deno ≈244 MB PSS = ≈336 MB PSS.
@@ -206,6 +294,8 @@ class StreamResolver:
             self._cookies_path: Optional[str] = cookies_path
         else:
             self._cookies_path = _resolve_cookies_tmp(cookies_path)
+        # stderr of the most recent failed yt-dlp run (used by the V8 fallback).
+        self._last_stderr: str = ""
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -235,6 +325,10 @@ class StreamResolver:
         log_memory("BEFORE_RESOLVE")
 
         async with _RESOLVE_SEMAPHORE:
+            # Return freed bot-process memory to the OS before the Deno peak.
+            # Best-effort; logs RSS before/after as evidence ([MEM][TRIM]).
+            trim_process_memory()
+
             # [MEM DIAGNOSTIC] Start background polling task to capture peak during Deno JIT
             _stop_poll = asyncio.Event()
             _poll_task = asyncio.create_task(
@@ -242,7 +336,7 @@ class StreamResolver:
             )
             try:
                 url = await asyncio.wait_for(
-                    self._resolve_subprocess(webpage_url),
+                    self._resolve_with_v8_fallback(webpage_url),
                     timeout=STREAM_RESOLVE_TIMEOUT_SEC,
                 )
                 if url:
@@ -292,7 +386,45 @@ class StreamResolver:
 
     # ── Private async subprocess ───────────────────────────────────────────────
 
-    async def _resolve_subprocess(self, webpage_url: str) -> Optional[str]:
+    async def _resolve_with_v8_fallback(self, webpage_url: str) -> Optional[str]:
+        """
+        Run the resolve with the configured Deno V8 flags; if (and only if) the
+        failure looks flag-induced, retry ONCE without them.
+
+        * Ordinary failures (private video, no format, ...) are NOT retried.
+        * Timeouts / cancellation propagate untouched (no retry).
+        * A retry that succeeds latches the flags off for this process, so the
+          bad flag costs one extra attempt, not one per /play.
+        * If the retry also fails, the flags are left enabled (the failure was
+          not the flags) and None is returned.
+        """
+        global _v8_flags_disabled
+        flags = _deno_v8_flags()
+        self._last_stderr = ""
+        result = await self._resolve_subprocess(webpage_url, use_v8_flags=True)
+        if result is not None or flags is None:
+            return result
+        if not _V8_FLAG_FAILURE_RE.search(self._last_stderr):
+            return None
+
+        logger.warning(
+            "[RESOLVE] Failure looks V8-flag related (flags='{}') — "
+            "retrying once without DENO_V8_FLAGS",
+            flags,
+        )
+        retry = await self._resolve_subprocess(webpage_url, use_v8_flags=False)
+        if retry is not None:
+            _v8_flags_disabled = True
+            logger.warning(
+                "[RESOLVE] Resolve succeeded without V8 flags — flags '{}' "
+                "DISABLED for this process (set {}=off to silence, or fix the value)",
+                flags, _V8_FLAGS_ENV_VAR,
+            )
+        return retry
+
+    async def _resolve_subprocess(
+        self, webpage_url: str, use_v8_flags: bool = True
+    ) -> Optional[str]:
         """
         Spawn yt-dlp as a subprocess and return the direct audio URL.
 
@@ -340,11 +472,19 @@ class StreamResolver:
             _PLAYER_CLIENT, _DIAGNOSTIC, webpage_url,
         )
 
+        v8_flags = _deno_v8_flags() if use_v8_flags else None
+        logger.info(
+            "[RESOLVE] DENO_V8_FLAGS set by the bot for the yt-dlp child: {}  "
+            "(what Deno itself received is logged by [MEM] deno lines)",
+            repr(v8_flags) if v8_flags else "<not set>",
+        )
+
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,   # new pgid — safe group kill on timeout
+            env=_subprocess_env(v8_flags),
         )
 
         stdout = b""
@@ -370,6 +510,7 @@ class StreamResolver:
 
         if proc.returncode != 0:
             err = stderr.decode(errors="replace").strip()
+            self._last_stderr = err
             logger.error(
                 "[RESOLVE] yt-dlp exited {}  url='{}'  client={}\nstderr: {}",
                 proc.returncode, webpage_url, _PLAYER_CLIENT, err[:500],

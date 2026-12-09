@@ -2347,3 +2347,30 @@ Local branch `phase1-playback-controls`, created from `main` at `d82b9d1` (same 
 - The unpublished `stage0-memory-diagnostics` and `query-log-redaction` branches will conflict with this work in `controller.py` and `youtube.py` when merged.
 
 **Remaining work:** Phases 2–8 (queue operations, inline buttons, loop/volume/seek, voice lifecycle recovery, DJ mode, search/history, full regression) — not started.
+
+---
+
+### 2026-11-29 — Resolver memory budget (Deno V8 flags + pre-resolve trim) (LOCAL branch `fix/deno-memory-budget`, based on `phase1-playback-controls` `ca93d7e`; NOT committed, NOT pushed, NOT deployed; NOT VALIDATED on Render)
+
+**Trigger (evidence from Render, read-only, 2026-11-26):** `/stop` then `/play` on Render Free (512 MiB) → `server_failed` `oomKilled` at 04:01:55Z. Per-process RSS during the two resolves: Deno (child of yt-dlp) grows ≈93 → ≈258 MB while yt-dlp-ejs parses the player JS; yt-dlp ≈96 MB and the bot's Python process are flat during the resolve. Bot Python RSS was 159 MB before the first resolve and 194 MB before the second (after join+play, two searches, `/stop`). First resolve peaked at ≈513 MB RSS (cgroup peak 512.0 MB = the limit) and survived; the second reached 547 MB RSS / 505 MB cgroup at t+20 s and was killed with Deno still climbing. Deployed code was Phase 1 + memory diagnostics (commit `68d8c70`, pushed by the user; not in the local history).
+
+**Root cause (CONFIRMED):** Deno's resolve peak (≈258 MB) + yt-dlp (≈96 MB) + the bot (≈159–194 MB) exceeds 512 MiB with ≈0–30 MB margin. Phase 1 logic is not involved (stop/queue/idle-start behaved correctly); `/stop` → `/play` merely exposed the extra bot RSS.
+**Not established:** why the bot grew 35 MB (glibc arena retention vs one-time ntgcalls init vs live objects). Only three RSS data points exist; no leak is claimed.
+
+**Change (2 new files + 2 modified code files + tests; Dockerfile and render.yaml untouched)**
+- `app/search/resolver.py`: passes `DENO_V8_FLAGS` to the yt-dlp child environment. Default `--max-semi-space-size=2` ONLY (soft flag: cannot cause a heap-limit crash). Override with `SHADE_DENO_V8_FLAGS` (e.g. `--max-old-space-size=160` for an A/B test); `SHADE_DENO_V8_FLAGS=off` disables. If a failure matches a V8-flag/heap signature in stderr (real Deno text: `V8 did not recognize flag '...'`; real V8 text: `Reached heap limit Allocation failed`), retries ONCE without flags; a successful retry latches the flags off for the process lifetime. Ordinary failures, timeouts and cancellations are not retried/latched. yt-dlp's argv (client, format, JS-challenge behaviour) is unchanged. Logs `[RESOLVE] DENO_V8_FLAGS set by the bot ...` per attempt (what the BOT sets; not proof Deno received it). Whether yt-dlp relays Deno's stderr is UNVERIFIED, so the fallback may never trigger; `off` is the reliable escape hatch.
+- `app/infrastructure/memprobe.py`: for `deno*` processes the existing `[MEM] ... DURING_RESOLVE` process lines now also show `DENO_V8_FLAGS_in_process_env='...'` (read from `/proc/<pid>/environ`; `<unset>` / `<unreadable>` otherwise). THIS is the observation that proves (or disproves) that yt-dlp forwards the environment to Deno.
+- `app/infrastructure/memtrim.py` (new): `gc.collect()` + glibc `malloc_trim(0)` (argtypes declared: `size_t` → `int`) with `[MEM][TRIM] rss_before/after/freed` log; never raises. Called once per resolve, under the resolve semaphore, before the yt-dlp spawn. Event-loop pause not demonstrated to matter on the bot (a 215 ms pause was seen only on a deliberately huge ~1.5M-object heap), so it stays synchronous.
+- Tests: `tests/test_resolver_memory.py` — subprocess/Deno MOCKED except where a test says it reads real `/proc` or the real libc. 37 tests in this module; full suite 199 run, 1 skipped (pydantic-dependent), on Python 3.12 and 3.13, also with `-W error`.
+- Analog evidence (NOT Deno; Node 22 / V8 12.4 + acorn parsing 3.2 MB): baseline ≈134 MB; `--max-semi-space-size=2` ≈116 MB; `--single-threaded-gc` ≈134 MB (no effect, removed from the default); `--max-old-space-size` 64–160 MB no reduction, fatal at 48 MB.
+
+**Alternatives considered:** hard `--max-old-space-size` default (needs the live heap size; kept as env override); skipping/altering the JS challenge or player client (rejected: unverifiable offline, previously found n-sig is required); caching the preprocessed player (yt-dlp-ejs supports it, but whether yt-dlp uses it is UNVERIFIED); aborting a resolve before the OOM (rejected for now: the first resolve touched 512 MB and succeeded); `MALLOC_ARENA_MAX=2` in the Dockerfile (hypothesis only; changing it together with the trim would confound the measurement).
+
+**UNVERIFIED — needs a real Render run**
+1. yt-dlp forwards its environment to the Deno child (otherwise the flags have no effect).
+2. The installed Deno accepts `--max-semi-space-size=2`. An unrecognised flag makes Deno log `V8 did not recognize flag '...'` and exit 1, which triggers the one-shot fallback ONLY if yt-dlp relays that text (unverified).
+3. Deno peak RSS vs the baseline ≈258 MB (read `[MEM][DURING_RESOLVE]` `deno.real` lines) and the cgroup peak.
+4. `[MEM][TRIM]` `freed=` value after a play→stop cycle (≈0 means the growth is live memory, not fragmentation).
+5. Audio still plays at full speed (a V8-flag problem could make yt-dlp skip n-sig and return a throttled URL without a non-zero exit).
+6. Repeat play → stop → play ×5 and confirm no `oomKilled` event. The 512 MiB issue must NOT be called fixed until this passes.
+Rollback: set `SHADE_DENO_V8_FLAGS=off` (no rebuild), or revert the branch.

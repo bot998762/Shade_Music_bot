@@ -70,6 +70,30 @@ def _read_proc_status(pid: int) -> Optional[Dict[str, str]]:
         return None
 
 
+def _read_environ_var(pid: int, key: str, proc_root: str = "/proc") -> str:
+    """
+    Read one variable from /proc/<pid>/environ — the environment the process
+    was EXEC'd with (same-uid processes only).
+
+    Returns the value, ``"<unset>"`` if the environment is readable but the
+    variable is absent, or ``"<unreadable>"`` if /proc/<pid>/environ cannot be
+    read (process gone, permission).  Never raises.
+
+    Used to observe what the Deno child ACTUALLY received (DENO_V8_FLAGS) —
+    the only evidence that yt-dlp forwards the bot's environment to Deno.
+    """
+    try:
+        with open(f"{proc_root}/{pid}/environ", "rb") as f:
+            raw = f.read()
+    except (OSError, ValueError):
+        return "<unreadable>"
+    prefix = key.encode() + b"="
+    for entry in raw.split(b"\x00"):
+        if entry.startswith(prefix):
+            return entry[len(prefix):].decode(errors="replace")
+    return "<unset>"
+
+
 def _read_smaps_rollup(pid: int) -> Optional[Dict[str, int]]:
     """
     Parse /proc/<pid>/smaps_rollup for PSS and private memory fields.
@@ -120,6 +144,9 @@ def _proc_info(pid: int) -> Optional[Dict]:
     except (ProcessLookupError, PermissionError, OSError):
         pgid = -1
 
+    # Deno processes only: record the DENO_V8_FLAGS the process was started with.
+    v8_env = _read_environ_var(pid, "DENO_V8_FLAGS") if name.startswith("deno") else None
+
     smaps = _read_smaps_rollup(pid)
     if smaps:
         pss_kb = smaps.get("Pss", 0)
@@ -144,6 +171,7 @@ def _proc_info(pid: int) -> Optional[Dict]:
         "shared_dirty_mb":  round(shared_dirty_kb / 1024, 1) if smaps else None,
         "smaps_available":  smaps is not None,
         "cmd":              cmd[:80],
+        "v8_env":           v8_env,
     }
 
 
@@ -218,6 +246,10 @@ def _format_proc(p: Dict) -> str:
     return (
         f"    {p['name']}[{p['pid']}] ppid={p['ppid']} pgid={p['pgid']}: "
         f"{rss}  {pss}  {priv}  cmd={p['cmd']!r}"
+        + (
+            f"  DENO_V8_FLAGS_in_process_env={p['v8_env']!r}"
+            if p.get("v8_env") is not None else ""
+        )
     )
 
 
