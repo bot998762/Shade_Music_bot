@@ -32,6 +32,7 @@ from pyrogram import Client
 from app.bootstrap import shutdown as _shutdown
 from app.bootstrap import startup as _startup
 from app.infrastructure.config import Settings
+from app.infrastructure import diagnostics as _diagnostics
 from app.infrastructure.database import DatabaseManager
 from app.infrastructure.logger import logger
 from app.playback.cleanup import CleanupService
@@ -71,6 +72,7 @@ class ApplicationLifecycle:
         self._cleanup:    Optional[CleanupService]     = None
         self._monitor:    Optional[StreamMonitor]      = None
         self.controller:  Optional[PlaybackController] = None
+        self._diag:       Optional[_diagnostics.DiagnosticsHandle] = None
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -152,9 +154,20 @@ class ApplicationLifecycle:
         log_memory("STARTUP_BASELINE")
         log_cgroup_only("STARTUP_CGROUP")
 
+        # [DIAG] Phase A read-only diagnostics (versions, yt-dlp cache, idle
+        # memory sampler).  Launched in the background: never delays startup,
+        # never raises, never touches playback.
+        try:
+            self._diag = _diagnostics.start_diagnostics(self._shutdown_event)
+        except Exception as exc:  # pragma: no cover — defensive
+            logger.warning("[DIAG] not started: {}", type(exc).__name__)
+
     async def stop(self) -> None:
         """Shut down all sub-systems in reverse startup order."""
         logger.info("[SHUTDOWN] Starting graceful shutdown...")
+
+        if self._diag is not None:
+            await self._diag.stop()   # bounded, never raises
 
         await _shutdown.stop_voice_chat(self._voice)
         _shutdown.stop_search(self._search, self._resolver)

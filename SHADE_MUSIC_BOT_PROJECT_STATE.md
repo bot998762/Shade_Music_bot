@@ -2374,3 +2374,27 @@ Local branch `phase1-playback-controls`, created from `main` at `d82b9d1` (same 
 5. Audio still plays at full speed (a V8-flag problem could make yt-dlp skip n-sig and return a throttled URL without a non-zero exit).
 6. Repeat play → stop → play ×5 and confirm no `oomKilled` event. The 512 MiB issue must NOT be called fixed until this passes.
 Rollback: set `SHADE_DENO_V8_FLAGS=off` (no rebuild), or revert the branch.
+
+---
+
+### 2026-12-10 — Phase A read-only diagnostics (LOCAL branch `diag/phase-a-idle-diagnostics`, based on `main` `ba71e13`; NOT committed, NOT pushed, NOT deployed)
+
+**Why:** Test A on Render (2026-12-09) showed (a) an OOM kill with the Deno V8 flag active, at the top of an idle baseline that had drifted from ≈161 MB (12:20Z) to ≈229 MB (19:20Z) with NO logged activity, and (b) 37–42 s command→playing latency, 28–38 s of it in the resolver at the 0.15 CPU cap. Before any optimisation the following are UNKNOWN and need evidence: exact yt-dlp / yt-dlp-ejs / Deno versions; whether yt-dlp's cache directory exists, is writable and is kept between resolves; whether the deployed yt-dlp has the preprocessed-player cache switch (public report: `EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE`, shipped disabled, reason unknown); what holds the idle growth.
+
+**Change (diagnostics only; 2 new files + 1 small edit; nothing else touched)**
+- `app/infrastructure/diagnostics.py` (new).
+  - `[DIAG][STARTUP]` once, in the BACKGROUND (never delays startup; hard cap 10 s; runs in a daemon thread so it can never delay shutdown): versions of yt-dlp, yt-dlp-ejs (`importlib.metadata`) and Deno (`deno --version`, first line, minimal environment); yt-dlp cache dir path (rule: `$XDG_CACHE_HOME/yt-dlp` else `~/.cache/yt-dlp`), exists / writable (`os.access`, no test write) / file+dir count / total bytes, scan bounded to 5000 entries AND 1 s, symlinks not followed, NO file names logged; a read-only text probe of `yt_dlp/extractor/youtube/**/*.py` for the string `_ENABLE_PREPROCESSED_PLAYER_CACHE` that logs package-relative file, SHA-256 and ±4 source lines (max 3 matches, 200 files, 1 MiB/file, 1 s). The probe imports NO yt-dlp module and sets/changes NOTHING; the cache is NOT enabled.
+  - `[DIAG][IDLE]` every 10 min (first sample at startup): `VmRSS`, `smaps_rollup` Rss/Pss/Pss_Anon/Pss_File/Private_Dirty/Anonymous/Swap, Python thread count, OS thread count (`/proc/self/status` `Threads`), asyncio task count. `tasks` = `len(asyncio.all_tasks())` and INCLUDES the sampler's own task. A sample is skipped while the resolver semaphore is held (count reported in the next line). Waits on events (not sleep): `stop()` and the lifecycle shutdown event end it immediately; `stop()` waits ≤ 1 s. No `tracemalloc`. Every failure is isolated to one warning line.
+  - Pyrogram peer caches are deliberately NOT inspected (internal API unverified for pyrofork).
+- `app/bootstrap/lifecycle.py`: import, one attribute, `start_diagnostics(self._shutdown_event)` after the existing STARTUP_CGROUP block (try/except), and `await self._diag.stop()` first in `stop()`.
+- `tests/test_diagnostics.py` (new, 43 tests): bounded scans (entries, time, symlinks, no names), source probe read-only (file hash/mtime unchanged, `sys.modules` unchanged), failure isolation, no secrets/peer data in output, sampler skip/stop/shutdown/leftover-task behaviour, background start never waits, static guarantees (no write-mode opens, no tracemalloc, no yt_dlp import, wiring order). Full suite: 242 run, 1 skipped, on Python 3.12 and 3.13, also with `-W error`.
+
+**NOT changed:** resolver, controller, voice, startup, Dockerfile, render.yaml, yt-dlp arguments, Deno flags, Pyrogram configuration, memory-trim behaviour, any cache setting.
+
+**UNVERIFIED (to be answered by the first Render run)**
+1. Whether the installed yt-dlp still contains `_ENABLE_PREPROCESSED_PLAYER_CACHE` (and in which file); the reason it is disabled must be read from the logged source lines — if no comment is logged the reason is still unknown and enabling is NOT shown to be safe.
+2. That yt-dlp's cache dir really is the path computed here (it would differ with `--cache-dir`, which the bot does not pass) and that `os.access(W_OK)` matches real writability on Render's filesystem.
+3. That `deno --version` through the wrapper prints a normal first line in the container.
+4. What `[DIAG][IDLE]` shows over ≈8 h idle; the growth cause is not established and no leak is claimed.
+5. Added cost per sample/startup is estimated (a few ms; ≈50–300 ms once at start), not measured on Render.
+Deployment is a separate approval (one restart interrupts playback).
